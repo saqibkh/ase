@@ -1,0 +1,99 @@
+name: GPU tests (simulated H100)
+
+# Optional, non-required check. The hosted runners have no GPU, so this builds
+# the GoogleTest suites and runs them on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). A simulator cannot reproduce
+# hardware-specific behavior or timing, so it complements real-GPU testing and
+# does not replace it.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "include/**"
+      - "src/**"
+      - "test/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: gpu-sim-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-sim:
+    name: CUDA 13.0, simulated H100
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      # library-path is disabled so that the toolkit's cuBLAS and cuSOLVER are
+      # the ones ase links against.
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+          library-path: "false"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libopenblas-dev liblapack-dev
+
+      # 90-virtual embeds compute_90 PTX only (the simulator runs PTX, not
+      # SASS) and the simulator needs the shared CUDA runtime. ase itself is
+      # built as a static library: with the default shared library the
+      # solver kernels were reported as unregistered stubs and the first
+      # solve failed with "invalid device function". Benchmarks are off.
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared \
+            -DCUDAToolkit_ROOT=/usr/local/cuda-13.0 \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+            -DBLA_VENDOR=OpenBLAS \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DASE_BUILD_BENCH=OFF \
+            -DASE_BUILD_TESTS=ON
+
+      - name: Build
+        run: vgpu run --preload cmake --build build -j3 --target ase_test
+
+      # The tests GTEST_SKIP() when no CUDA device is visible, so the step
+      # fails on skipped tests, on a simulator or CUDA error, and unless the
+      # virtual GPU was initialized, every test passed and each solver stage
+      # (band reduction, bulge chasing, back-transform) launched a kernel,
+      # as the --counters launch lines show. Each group runs under its own
+      # timeout, with output streamed to the log.
+      - name: Run the tests
+        run: |
+          set -o pipefail
+          mkdir -p logs
+          run_group() {
+            name=$1; filter=$2; limit=$3; expect=$4; kernels=$5
+            echo "::group::$name"
+            timeout -s KILL "$limit" vgpu run --counters build/ase_test --gtest_filter="$filter" 2>&1 | tee "logs/$name.log"
+            echo "::endgroup::"
+            grep -q 'virtual GPU platform initialized' "logs/$name.log" || { echo "::error::$name did not run on the virtual GPU"; exit 1; }
+            if grep -Eq 'SKIPPED|VirtualGPU error|CUDA error|no CUDA-capable' "logs/$name.log"; then
+              echo "::error::$name: skipped test or device error"; exit 1
+            fi
+            if grep -q 'FAILED' "logs/$name.log"; then echo "::error::$name: failed test"; exit 1; fi
+            grep -q "\[  PASSED  \] $expect test" "logs/$name.log" || { echo "::error::$name: expected $expect passing tests"; exit 1; }
+            for k in $kernels; do
+              grep '\[vgpu\]\[counters\]' "logs/$name.log" | grep -q "$k" || { echo "::error::$name: no launch of $k"; exit 1; }
+            done
+          }
+          run_group handle 'handle.*' 10m 4
+          run_group solve_small 'solve.Identity:solve.RepeatedEigenvalues:solve.ClusteredEigenvalues' 20m 3 'dbbr_extract_reflectors dbbr_larft bc_pack_kernel bc_chase_kernel bc_extract_kernel back_kernel'
+          run_group solve_random 'solve.RandomAcrossSizes' 40m 1 'dbbr_extract_reflectors dbbr_larft bc_pack_kernel bc_chase_kernel bc_extract_kernel back_kernel'
